@@ -116,6 +116,24 @@ EXTRACT_POINTS_JS = r"""
   const sane = (n) => !Number.isNaN(n) && n >= 0 && n < 10000000;
   const plainNumber = /^([\d]{1,3}(?:,[\d]{3})+|[\d]+)$/;   // "16,175" or "250"
 
+  // Numbers inside a slider / progress / gauge are axis marks (e.g. the
+  // 15,000-20,000 track under the balance), NOT the balance itself.
+  const inSliderWidget = (el) => {
+    let node = el;
+    for (let i = 0; i < 6 && node; i++) {
+      const role = (node.getAttribute && node.getAttribute("role")) || "";
+      if (/slider|progressbar|meter/i.test(role)) return true;
+      if (node.tagName === "INPUT" && /range/i.test(node.getAttribute("type") || "")) return true;
+      if (node.hasAttribute && (node.hasAttribute("aria-valuemin") ||
+          node.hasAttribute("aria-valuemax") || node.hasAttribute("aria-valuenow"))) return true;
+      const id = (node.className && node.className.baseVal !== undefined)
+        ? node.className.baseVal : (node.className || "");
+      if (/slider|progress|range|track|rail|gauge|meter/i.test((id + " " + (node.id || "")))) return true;
+      node = node.parentElement;
+    }
+    return false;
+  };
+
   // Collect every on-screen number drawn as plain text (no £/$/€/%), via a
   // text-node walk so it works whatever wraps the number. Each record keeps
   // the value, the font size it's drawn at, its position, and the parent el.
@@ -136,7 +154,7 @@ EXTRACT_POINTS_JS = r"""
     const r = el.getBoundingClientRect();
     if (r.width === 0 && r.height === 0) continue;
     const fontSize = parseFloat(getComputedStyle(el).fontSize) || 0;
-    numbers.push({ n, fontSize, top: r.top, el });
+    numbers.push({ n, fontSize, top: r.top, el, slider: inSliderWidget(el) });
   }
 
   const climbText = (el, levels) => {
@@ -145,30 +163,20 @@ EXTRACT_POINTS_JS = r"""
     return out;
   };
 
-  // --- Strategy 1a (primary): anchor on the "More Points" label. Find the
-  // card that holds it, then take the biggest plain number inside that card.
-  const labels = [];
-  for (const el of document.querySelectorAll("body *")) {
-    if (el.children.length > 2) continue;
-    const t = (el.textContent || "").trim();
-    if (/^more\s*points$/i.test(t)) labels.push(el);
-  }
-  for (const lbl of labels) {
-    // Climb a few levels to the surrounding card.
-    let card = lbl;
-    for (let i = 0; i < 4 && card.parentElement; i++) card = card.parentElement;
-    const inside = numbers
-      .filter((x) => card.contains(x.el))
-      .sort((a, b) => b.fontSize - a.fontSize || a.top - b.top);
-    if (inside.length) return inside[0].n;
-  }
+  // Real balance numbers = plain numbers that aren't slider/axis marks.
+  const real = numbers.filter((x) => !x.slider);
 
-  // --- Strategy 1b: a number whose nearby text (self + up to 4 ancestors)
-  // says "more points", biggest font wins.
-  const nearPoints = numbers
+  // --- Strategy 1a (primary): among balance numbers whose nearby text says
+  // "more points" / "points", the balance is the one drawn largest.
+  const nearPoints = real
     .filter((x) => /more\s*points|points\b|pts\b/i.test(climbText(x.el, 4)))
     .sort((a, b) => b.fontSize - a.fontSize || a.top - b.top);
   if (nearPoints.length) return nearPoints[0].n;
+
+  // --- Strategy 1b: no "points" text matched (markup differs) — take the
+  // largest plain number on the page that isn't a slider mark.
+  const biggest = real.slice().sort((a, b) => b.fontSize - a.fontSize || a.top - b.top);
+  if (biggest.length) return biggest[0].n;
 
   // --- Strategy 2: an element that itself reads like "N points".
   const patterns = [
@@ -640,7 +648,85 @@ async def screenshot_cmd(interaction: discord.Interaction):
     if file:
         await interaction.response.send_message("Here's the last page the bot saw:", file=file, ephemeral=True)
     else:
-        await interaction.response.send_message("No screenshot yet. Run /check first.", ephemeral=True)
+        await interaction.response.send_message("No screenshot yet. Run a check first.", ephemeral=True)
+
+
+# ---------------------------------------------------------- button panel ---
+
+class CodeForm(discord.ui.Modal, title="Sign-in code"):
+    code = discord.ui.TextInput(
+        label="Code from the Morrisons email or text",
+        placeholder="e.g. 123456",
+        max_length=16,
+    )
+
+    async def on_submit(self, interaction: discord.Interaction):
+        if checker.give_code(str(self.code)):
+            await interaction.response.send_message("Got it, signing in...", ephemeral=True)
+        else:
+            await interaction.response.send_message("I'm not waiting for a code right now.", ephemeral=True)
+
+
+async def _deny_if_not_owner(interaction: discord.Interaction) -> bool:
+    if interaction.user.id != OWNER_ID:
+        await interaction.response.send_message("Sorry, only the bot's owner can use this.", ephemeral=True)
+        return True
+    return False
+
+
+class PanelView(discord.ui.View):
+    """Persistent panel of buttons. custom_ids are fixed so the buttons keep
+    working after the bot restarts (registered via client.add_view)."""
+
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @discord.ui.button(label="Check points", style=discord.ButtonStyle.success,
+                       emoji="🟢", custom_id="morrisons:check")
+    async def check_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if await _deny_if_not_owner(interaction):
+            return
+        await interaction.response.send_modal(CheckForm())
+
+    @discord.ui.button(label="Last screenshot", style=discord.ButtonStyle.secondary,
+                       emoji="🖼️", custom_id="morrisons:screenshot")
+    async def screenshot_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if await _deny_if_not_owner(interaction):
+            return
+        file = screenshot_file()
+        if file:
+            await interaction.response.send_message("Here's the last page the bot saw:", file=file, ephemeral=True)
+        else:
+            await interaction.response.send_message("No screenshot yet. Run a check first.", ephemeral=True)
+
+    @discord.ui.button(label="Enter code", style=discord.ButtonStyle.secondary,
+                       emoji="🔑", custom_id="morrisons:code")
+    async def code_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if await _deny_if_not_owner(interaction):
+            return
+        await interaction.response.send_modal(CodeForm())
+
+
+def panel_embed() -> discord.Embed:
+    embed = discord.Embed(
+        title="Morrisons More points",
+        description=(
+            "Tap a button to use the bot. Nothing is ever saved.\n\n"
+            "🟢 **Check points** — enter your accounts and check every balance\n"
+            "🖼️ **Last screenshot** — see the last page the bot's browser saw\n"
+            "🔑 **Enter code** — submit a sign-in code when the bot asks for one"
+        ),
+        colour=MORRISONS_GREEN,
+    )
+    embed.set_footer(text="Only the bot's owner can use these buttons.")
+    return embed
+
+
+@tree.command(name="panel", description="Post the Morrisons points panel with buttons")
+@owner_only()
+async def panel_cmd(interaction: discord.Interaction):
+    # Public message so the panel stays in the channel; buttons are owner-only.
+    await interaction.response.send_message(embed=panel_embed(), view=PanelView())
 
 
 @tree.error
@@ -652,6 +738,7 @@ async def on_command_error(interaction: discord.Interaction, error: app_commands
 
 @client.event
 async def setup_hook():
+    client.add_view(PanelView())  # keep panel buttons working after restarts
     if GUILD_ID:
         guild = discord.Object(id=GUILD_ID)
         tree.copy_global_to(guild=guild)
