@@ -13,14 +13,12 @@ Commands (only you, the OWNER_ID, can use them):
   /code         Give the bot the sign-in code Morrisons emailed or texted you
   /screenshot   See what the bot's browser saw last time (handy if something breaks)
 
-In the /check form, put one account per line:
+In the /check form, put one account per line as `email:password`. Anything after
+a "|" is ignored, so pasting a combo list works too:
 
-    Mum | mum@example.com | herpassword
-    Dad | dad@example.com | hispassword
-    me@example.com | mypassword
-
-The name is optional. If you leave it out, the email is used as the name. Use the
-"|" bar between the parts (your keyboard's \\ key, shift).
+    mum@example.com:herpassword
+    dad@example.com:hispassword | whatever | junk
+    me@example.com:mypassword
 """
 
 import asyncio
@@ -61,43 +59,38 @@ class NeedsAttention(Exception):
 # {"label": "Mum", "email": "...", "password": "..."}.
 
 def parse_accounts(text: str) -> list[dict]:
-    """Turn the pasted form text into a list of accounts. Raises NeedsAttention on bad input."""
+    """Turn the pasted form text into a list of accounts. Raises NeedsAttention on bad input.
+
+    Each line is `email:password`, and anything after a `|` is ignored. So a
+    "combo" line like `mum@example.com:secret | whatever | junk` works: only the
+    first part, up to the first `|`, is read, and that part is split on the first
+    `:` into email and password.
+    """
     accounts, seen = [], set()
     for raw in text.splitlines():
         line = raw.strip()
         if not line:
             continue
-        # Split on | first, then fall back to a comma, then to whitespace.
-        if "|" in line:
-            parts = [p.strip() for p in line.split("|")]
-        elif "," in line:
-            parts = [p.strip() for p in line.split(",")]
-        else:
-            parts = line.split(None, 1)  # "email password"
 
-        if len(parts) >= 3:
-            # name, email, and the rest is the password (in case it has a | or , in it)
-            joiner = "|" if "|" in line else ("," if "," in line else " ")
-            label, email, password = parts[0], parts[1], joiner.join(parts[2:])
-        elif len(parts) == 2:
-            label, email, password = "", parts[0], parts[1]
-        else:
+        combo = line.split("|", 1)[0].strip()  # drop everything after the first |
+        if ":" not in combo:
             raise NeedsAttention(
                 f"Couldn't read this line:\n`{line}`\n"
-                "Use `name | email | password`, or just `email password`."
+                "Use `email:password` (anything after a `|` is ignored)."
             )
+        email, password = combo.split(":", 1)
+        email, password = email.strip(), password.strip()
 
         if "@" not in email or not password:
             raise NeedsAttention(
                 f"This line is missing an email or password:\n`{line}`\n"
-                "Use `name | email | password`, or just `email password`."
+                "Use `email:password` (anything after a `|` is ignored)."
             )
-        label = label or email
         key = email.lower()
         if key in seen:
             continue  # skip a repeated email
         seen.add(key)
-        accounts.append({"label": label, "email": email, "password": password})
+        accounts.append({"label": email, "email": email, "password": password})
 
     if not accounts:
         raise NeedsAttention("No accounts found. Put one account per line, like `Mum | mum@example.com | password`.")
@@ -475,9 +468,9 @@ def screenshot_file():
 
 class CheckForm(discord.ui.Modal, title="Check Morrisons points"):
     accounts = discord.ui.TextInput(
-        label="Accounts (one per line)",
+        label="Accounts (one per line, email:password)",
         style=discord.TextStyle.paragraph,
-        placeholder="Mum | mum@example.com | password\nDad | dad@example.com | password\nme@example.com | password",
+        placeholder="mum@example.com:password\ndad@example.com:password | junk ignored\nme@example.com:password",
         max_length=3000,
     )
 

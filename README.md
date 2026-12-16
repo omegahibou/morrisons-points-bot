@@ -16,15 +16,13 @@ Only you (the `OWNER_ID`) can use these.
 
 ### The /check form
 
-Put **one account per line**, with a `|` bar between the parts:
+Put **one account per line** as `email:password`. Anything after a `|` is ignored, so you can paste a combo list straight in:
 
 ```
-Mum | mum@example.com | herpassword
-Dad | dad@example.com | hispassword
-me@example.com | mypassword
+mum@example.com:herpassword
+dad@example.com:hispassword | whatever | junk
+me@example.com:mypassword
 ```
-
-The name (Mum, Dad...) is optional. If you leave it out, the email is used as the name. The `|` is the `\` key with Shift. You can also use commas instead of bars.
 
 The bot checks each account one at a time (so Morrisons doesn't think it's a robot) and replies with:
 - A summary showing each account's points and how many £5 Fivers they're worth
@@ -61,6 +59,6 @@ No database or volume is needed, because the bot saves nothing.
 ## If something goes wrong
 
 - **"Couldn't spot the points balance"**: run `/screenshot` and send the picture to Claude so the bot can be pointed at where Morrisons shows the number.
-- **Wrong password message**: double-check that account's line in the `/check` form.
+- **Wrong password message**: double-check that account's `email:password` in the `/check` form.
 - **Captcha**: the bot stops for that account and tells you. Sign in to that account once yourself at groceries.morrisons.com, wait a while, then try again.
 - **Commands don't show up**: set `GUILD_ID` so they appear instantly, or wait up to an hour.
