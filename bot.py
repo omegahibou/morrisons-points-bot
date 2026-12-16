@@ -42,7 +42,7 @@ MAX_ACCOUNTS = 10
 
 HOME_URL = "https://groceries.morrisons.com/"
 LOGIN_URL = "https://groceries.morrisons.com/login"
-MORE_URL = "https://more.morrisons.com/home"  # the More dashboard, where points and Fivers are shown
+MORE_URL = "https://more.morrisons.com/tabs/home"  # the More dashboard, where points and Fivers are shown
 FIVER_POINTS = 5000  # 5,000 More points = one £5 Fiver
 MORRISONS_GREEN = 0x00563F
 
@@ -356,7 +356,6 @@ class MorrisonsChecker:
 
         page.on("response", lambda r: asyncio.ensure_future(on_response(r)))
         try:
-            await self._login(page, account, notify)
             await self._open_more_dashboard(page, account, notify)
             points = await self._read_points(page, json_hits)
             await self._snap(page)
@@ -369,25 +368,56 @@ class MorrisonsChecker:
         finally:
             await page.close()
 
-    async def _open_more_dashboard(self, page, account, notify):
-        """Open more.morrisons.com, the dashboard that shows the points and Fivers balance."""
-        await page.goto(MORE_URL, wait_until="domcontentloaded")
-        await self._settle(page)
-        # If the More site still shows a Log in button, click it: the Morrisons
-        # account session we just created usually signs us in without a password.
+    async def _dismiss_cookies(self, page):
+        """Close the More cookie banner, choosing the privacy-preserving option."""
+        labels = [
+            "Accept only required", "Only required", "Reject All", "Reject all",
+            "Necessary only", "Accept required", "Manage",
+        ]
+        for name in labels:
+            try:
+                btn = page.get_by_role("button", name=re.compile(name, re.I)).first
+                if await btn.count() and await btn.is_visible():
+                    await btn.click()
+                    await page.wait_for_timeout(600)
+                    return
+            except Exception:
+                pass
         try:
-            btn = page.locator('a:has-text("Log in"), button:has-text("Log in")').first
+            btn = page.locator(
+                'button:has-text("Accept only required"), a:has-text("Accept only required")'
+            ).first
             if await btn.count() and await btn.is_visible():
                 await btn.click()
-                await self._settle(page)
-                if "auth.morrisons.com" in page.url:
-                    await self._fill_auth(page, account, notify)
-                    await self._settle(page)
-                if "more.morrisons.com" not in page.url:
-                    await page.goto(MORE_URL, wait_until="domcontentloaded")
-                    await self._settle(page)
+                await page.wait_for_timeout(600)
         except Exception:
             pass
+
+    async def _open_more_dashboard(self, page, account, notify):
+        """Open the More dashboard (more.morrisons.com) and make sure we're signed in."""
+        await page.goto(MORE_URL, wait_until="domcontentloaded")
+        await self._settle(page)
+        await self._dismiss_cookies(page)
+
+        # If we're on the signed-out landing, sign in via its Log in button.
+        login_btn = page.locator(
+            'a:has-text("Log in"), button:has-text("Log in"), ion-button:has-text("Log in")'
+        ).first
+        if await login_btn.count() and await login_btn.is_visible():
+            await login_btn.click()
+            await self._settle(page)
+            await self._dismiss_cookies(page)
+            on_auth = "auth.morrisons.com" in page.url
+            has_form = await page.locator(
+                'input[name="username"], input[type="email"], input[name="password"], input[type="password"]'
+            ).count()
+            if on_auth or has_form:
+                await self._fill_auth(page, account, notify)
+                await self._settle(page)
+            if "more.morrisons.com" not in page.url:
+                await page.goto(MORE_URL, wait_until="domcontentloaded")
+                await self._settle(page)
+            await self._dismiss_cookies(page)
 
     async def check_all(self, accounts, notify) -> list[dict]:
         """Check every account in turn, in its own fresh browser session. Returns a result per account."""
