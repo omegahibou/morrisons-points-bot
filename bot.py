@@ -1,0 +1,560 @@
+"""
+Morrisons Points Bot
+--------------------
+A Discord bot that signs in to one or more Morrisons accounts and tells you how
+many More points each one has. Handy for checking a whole family at once.
+
+Nothing is stored. You type the accounts into a private form each time, the bot
+checks them and then throws the details away. No emails or passwords are kept on
+disk, and the bot uses a fresh browser each time.
+
+Commands (only you, the OWNER_ID, can use them):
+  /check        Open a private form, paste your accounts, and get each one's points
+  /code         Give the bot the sign-in code Morrisons emailed or texted you
+  /screenshot   See what the bot's browser saw last time (handy if something breaks)
+
+In the /check form, put one account per line:
+
+    Mum | mum@example.com | herpassword
+    Dad | dad@example.com | hispassword
+    me@example.com | mypassword
+
+The name is optional. If you leave it out, the email is used as the name. Use the
+"|" bar between the parts (your keyboard's \\ key, shift).
+"""
+
+import asyncio
+import io
+import logging
+import os
+import re
+import time
+
+import discord
+from discord import app_commands
+from playwright.async_api import async_playwright
+
+# ---------------------------------------------------------------- settings ---
+
+DISCORD_TOKEN = os.environ["DISCORD_TOKEN"]
+OWNER_ID = int(os.environ["OWNER_ID"])
+GUILD_ID = int(os.getenv("GUILD_ID", "0") or 0)
+CODE_WAIT_MINUTES = 5
+MAX_ACCOUNTS = 10
+
+HOME_URL = "https://groceries.morrisons.com/"
+LOGIN_URL = "https://groceries.morrisons.com/login"
+FIVER_POINTS = 5000  # 5,000 More points = one £5 Fiver
+MORRISONS_GREEN = 0x00563F
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+log = logging.getLogger("morrisons-bot")
+
+
+class NeedsAttention(Exception):
+    """Something the bot can't sort out on its own (wrong password, captcha, etc)."""
+
+
+# ------------------------------------------------------------- accounts ---
+#
+# Accounts live only in memory for the length of one /check. An account is
+# {"label": "Mum", "email": "...", "password": "..."}.
+
+def parse_accounts(text: str) -> list[dict]:
+    """Turn the pasted form text into a list of accounts. Raises NeedsAttention on bad input."""
+    accounts, seen = [], set()
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        # Split on | first, then fall back to a comma, then to whitespace.
+        if "|" in line:
+            parts = [p.strip() for p in line.split("|")]
+        elif "," in line:
+            parts = [p.strip() for p in line.split(",")]
+        else:
+            parts = line.split(None, 1)  # "email password"
+
+        if len(parts) >= 3:
+            # name, email, and the rest is the password (in case it has a | or , in it)
+            joiner = "|" if "|" in line else ("," if "," in line else " ")
+            label, email, password = parts[0], parts[1], joiner.join(parts[2:])
+        elif len(parts) == 2:
+            label, email, password = "", parts[0], parts[1]
+        else:
+            raise NeedsAttention(
+                f"Couldn't read this line:\n`{line}`\n"
+                "Use `name | email | password`, or just `email password`."
+            )
+
+        if "@" not in email or not password:
+            raise NeedsAttention(
+                f"This line is missing an email or password:\n`{line}`\n"
+                "Use `name | email | password`, or just `email password`."
+            )
+        label = label or email
+        key = email.lower()
+        if key in seen:
+            continue  # skip a repeated email
+        seen.add(key)
+        accounts.append({"label": label, "email": email, "password": password})
+
+    if not accounts:
+        raise NeedsAttention("No accounts found. Put one account per line, like `Mum | mum@example.com | password`.")
+    if len(accounts) > MAX_ACCOUNTS:
+        raise NeedsAttention(f"That's {len(accounts)} accounts. Please keep it to {MAX_ACCOUNTS} at a time.")
+    return accounts
+
+
+def mask_email(email: str) -> str:
+    name, _, domain = email.partition("@")
+    return (name[:2] + "***@" + domain) if domain else email[:2] + "***"
+
+
+# ------------------------------------------------------- reading the points ---
+
+# Runs inside the Morrisons page. Morrisons shows the points balance in the top
+# right corner once you're signed in, so look there first.
+EXTRACT_POINTS_JS = r"""
+() => {
+  const toNumber = (s) => parseInt(String(s).replace(/[,\s]/g, ""), 10);
+  const patterns = [
+    /([\d][\d,]*)\s*(?:more\s*)?(?:points?|pts)\b/i,
+    /points?\s*(?:balance)?\s*[:\-]?\s*([\d][\d,]*)/i
+  ];
+  const findIn = (text) => {
+    if (!text) return null;
+    for (const re of patterns) {
+      const m = text.match(re);
+      if (m) {
+        const n = toNumber(m[1]);
+        if (!Number.isNaN(n) && n >= 0 && n < 10000000) return n;
+      }
+    }
+    return null;
+  };
+
+  const candidates = [];
+  for (const el of document.querySelectorAll("body *")) {
+    if (el.children.length > 3) continue;
+    const label = [el.getAttribute("aria-label"), el.getAttribute("title"), el.innerText]
+      .filter(Boolean).join(" ");
+    if (!/point|pts/i.test(label)) continue;
+    const r = el.getBoundingClientRect();
+    if (r.width === 0 && r.height === 0) continue;
+    if (r.top > 260) continue;            // header area only, not offers on the page
+    const n = findIn(label);
+    if (n !== null) candidates.push({ n, right: r.right, top: r.top });
+  }
+  if (candidates.length) {
+    candidates.sort((a, b) => b.right - a.right || a.top - b.top);
+    return candidates[0].n;
+  }
+
+  const tagged = document.querySelectorAll(
+    '[class*="loyalty" i], [data-test*="loyalty" i], [data-testid*="loyalty" i], ' +
+    '[class*="points-balance" i], [data-test*="points" i], [data-testid*="points" i]'
+  );
+  for (const el of tagged) {
+    const n = findIn(el.innerText || el.getAttribute("aria-label"));
+    if (n !== null) return n;
+  }
+  return null;
+}
+"""
+
+# Morrisons' own data feeds sometimes include the balance directly.
+BALANCE_KEYS = {
+    "pointsbalance", "pointbalance", "morepoints", "morepointsbalance", "currentpoints",
+    "availablepoints", "totalpoints", "loyaltypoints", "loyaltypointsbalance", "balancepoints",
+}
+LOYALTY_URL_HINT = re.compile(r"loyalty|more-?card|morecard|points|customer|account|profile", re.I)
+
+
+def find_balance_in_json(obj, url_is_loyalty: bool):
+    """Look through a JSON response for something that looks like a points balance."""
+    if isinstance(obj, dict):
+        for key, value in obj.items():
+            k = re.sub(r"[^a-z]", "", str(key).lower())
+            if k in BALANCE_KEYS or (url_is_loyalty and k in {"points", "balance"}):
+                if isinstance(value, (int, float)) and not isinstance(value, bool):
+                    return int(value)
+                if isinstance(value, str) and value.replace(",", "").isdigit():
+                    return int(value.replace(",", ""))
+                if isinstance(value, dict):
+                    inner = find_balance_in_json(value, True)
+                    if inner is not None:
+                        return inner
+            found = find_balance_in_json(value, url_is_loyalty)
+            if found is not None:
+                return found
+    elif isinstance(obj, list):
+        for item in obj[:50]:
+            found = find_balance_in_json(item, url_is_loyalty)
+            if found is not None:
+                return found
+    return None
+
+
+# ---------------------------------------------------------- the checker ---
+
+class MorrisonsChecker:
+    def __init__(self):
+        self.lock = asyncio.Lock()  # only one browser run at a time
+        self.code_future: asyncio.Future | None = None
+        self.last_screenshot: bytes | None = None
+
+    def give_code(self, code: str) -> bool:
+        if self.code_future and not self.code_future.done():
+            self.code_future.set_result(code)
+            return True
+        return False
+
+    async def _snap(self, page):
+        try:
+            self.last_screenshot = await page.screenshot(full_page=False)
+        except Exception:
+            pass
+
+    async def _settle(self, page, seconds: float = 6):
+        try:
+            await page.wait_for_load_state("networkidle", timeout=seconds * 1000)
+        except Exception:
+            pass
+        await page.wait_for_timeout(1500)
+
+    async def _read_points(self, page, json_hits: list[int]):
+        for _ in range(8):  # the header loads after the page, so try for a few seconds
+            try:
+                n = await page.evaluate(EXTRACT_POINTS_JS)
+            except Exception:
+                n = None
+            if n is not None:
+                return n
+            if json_hits:
+                return json_hits[-1]
+            await page.wait_for_timeout(1000)
+        return None
+
+    async def _check_captcha(self, page):
+        captcha = page.locator(
+            'iframe[src*="captcha" i], iframe[title*="captcha" i], [data-captcha-provider], '
+            '.ulp-captcha, #ulp-recaptcha, #ulp-hcaptcha, [class*="captcha" i]'
+        )
+        for i in range(await captcha.count()):
+            if await captcha.nth(i).is_visible():
+                await self._snap(page)
+                raise NeedsAttention(
+                    "Morrisons showed a captcha (a \"prove you're not a robot\" check), so the bot "
+                    "can't sign in to this account by itself. Sign in once at groceries.morrisons.com "
+                    "yourself, wait a few hours, then try again."
+                )
+
+    async def _error_text(self, page) -> str | None:
+        err = page.locator(
+            '#error-element-password, #error-element-username, #error-element-code, '
+            '.ulp-input-error-message, .ulp-alert-error, [role="alert"]:not(:empty)'
+        )
+        for i in range(await err.count()):
+            el = err.nth(i)
+            if await el.is_visible():
+                text = (await el.inner_text()).strip()
+                if text:
+                    return text
+        return None
+
+    async def _login(self, page, account, notify):
+        log.info("Signing in as %s", mask_email(account["email"]))
+        await page.goto(LOGIN_URL, wait_until="domcontentloaded")
+        await self._settle(page, 4)
+
+        if "auth.morrisons.com" not in page.url:
+            return  # already signed in (shouldn't happen with a fresh browser, but just in case)
+
+        await self._check_captcha(page)
+
+        # Step 1: email
+        email_box = page.locator('input[name="username"], input[type="email"]').first
+        await email_box.wait_for(state="visible", timeout=20000)
+        await email_box.fill(account["email"])
+        await email_box.press("Enter")
+
+        # Step 2: password
+        password_box = page.locator('input[name="password"], input[type="password"]').first
+        try:
+            await password_box.wait_for(state="visible", timeout=20000)
+        except Exception:
+            await self._check_captcha(page)
+            await self._snap(page)
+            msg = await self._error_text(page)
+            raise NeedsAttention(f"Morrisons didn't show the password box. {msg or ''}".strip())
+        await self._check_captcha(page)
+        await password_box.fill(account["password"])
+        await password_box.press("Enter")
+
+        # Step 3: wait to land back on the shop, entering a sign-in code if asked
+        deadline = time.monotonic() + 60
+        while time.monotonic() < deadline:
+            await page.wait_for_timeout(1500)
+            if "auth.morrisons.com" not in page.url:
+                log.info("Signed in as %s", mask_email(account["email"]))
+                return
+
+            await self._check_captcha(page)
+
+            code_box = page.locator(
+                'input[name="code"], input[autocomplete="one-time-code"], input[name="otp"]'
+            ).first
+            if await code_box.count() and await code_box.is_visible():
+                code = await self._ask_for_code(account, notify)
+                await code_box.fill(code)
+                await code_box.press("Enter")
+                deadline = time.monotonic() + 60
+                continue
+
+            msg = await self._error_text(page)
+            if msg:
+                await self._snap(page)
+                raise NeedsAttention(f"Morrisons said: \"{msg}\". Check this account's email and password.")
+
+        await self._snap(page)
+        raise NeedsAttention("Signing in took too long. Use /screenshot to see where it got stuck.")
+
+    async def _ask_for_code(self, account, notify) -> str:
+        loop = asyncio.get_running_loop()
+        self.code_future = loop.create_future()
+        await notify(
+            f"<@{OWNER_ID}> Morrisons sent a sign-in code for **{account['label']}** "
+            f"({mask_email(account['email'])}) by email or text. "
+            f"Type `/code` followed by the code within {CODE_WAIT_MINUTES} minutes."
+        )
+        try:
+            return (await asyncio.wait_for(self.code_future, CODE_WAIT_MINUTES * 60)).strip()
+        except asyncio.TimeoutError:
+            raise NeedsAttention(f"No code was entered in time for {account['label']}.")
+        finally:
+            self.code_future = None
+
+    async def _check_one(self, context, account, notify) -> int:
+        page = await context.new_page()
+        json_hits: list[int] = []
+
+        async def on_response(resp):
+            try:
+                if "morrisons" not in resp.url:
+                    return
+                if "json" not in (resp.headers.get("content-type") or ""):
+                    return
+                data = await resp.json()
+                n = find_balance_in_json(data, bool(LOYALTY_URL_HINT.search(resp.url)))
+                if n is not None:
+                    json_hits.append(n)
+            except Exception:
+                pass
+
+        page.on("response", lambda r: asyncio.ensure_future(on_response(r)))
+        try:
+            await self._login(page, account, notify)
+            await page.goto(HOME_URL, wait_until="domcontentloaded")
+            await self._settle(page)
+            points = await self._read_points(page, json_hits)
+            await self._snap(page)
+            if points is None:
+                raise NeedsAttention(
+                    "Signed in, but couldn't spot the points balance on the page. "
+                    "Use /screenshot and send it to Claude so the bot can be adjusted."
+                )
+            return points
+        finally:
+            await page.close()
+
+    async def check_all(self, accounts, notify) -> list[dict]:
+        """Check every account in turn, in its own fresh browser session. Returns a result per account."""
+        results = []
+        async with self.lock:
+            async with async_playwright() as p:
+                browser = await p.chromium.launch(headless=True)
+                try:
+                    for account in accounts:
+                        # A brand-new context per account: no saved cookies, nothing shared or kept.
+                        context = await browser.new_context(
+                            locale="en-GB",
+                            timezone_id="Europe/London",
+                            viewport={"width": 1366, "height": 900},
+                        )
+                        try:
+                            points = await self._check_one(context, account, notify)
+                            results.append({"account": account, "points": points, "error": None})
+                        except NeedsAttention as e:
+                            results.append({"account": account, "points": None, "error": str(e)})
+                        except Exception as e:
+                            log.exception("Check failed for %s", mask_email(account["email"]))
+                            results.append({"account": account, "points": None, "error": f"{e.__class__.__name__}: {e}"})
+                        finally:
+                            await context.close()  # drops this account's cookies immediately
+                finally:
+                    await browser.close()
+        return results
+
+
+# ------------------------------------------------------------- formatting ---
+
+def summary_embed(results: list[dict]) -> discord.Embed:
+    lines, total = [], 0
+    for r in results:
+        label = r["account"]["label"]
+        if r["points"] is None:
+            lines.append(f"⚠️ **{label}** — couldn't check")
+        else:
+            total += r["points"]
+            fivers = r["points"] // FIVER_POINTS
+            extra = f" · {fivers} Fiver{'s' if fivers != 1 else ''}" if fivers else ""
+            lines.append(f"**{label}** — {r['points']:,} points{extra}")
+    embed = discord.Embed(
+        title="Morrisons More points",
+        description="\n".join(lines),
+        colour=MORRISONS_GREEN,
+    )
+    total_fivers = total // FIVER_POINTS
+    embed.add_field(
+        name="Total",
+        value=f"{total:,} points across {len(results)} account{'s' if len(results) != 1 else ''}"
+              + (f" · worth £{total_fivers * 5} in Fivers" if total_fivers else ""),
+        inline=False,
+    )
+    embed.set_footer(text="Nothing was saved · checked")
+    embed.timestamp = discord.utils.utcnow()
+    return embed
+
+
+def summary_textfile(results: list[dict]) -> discord.File:
+    """A plain-text summary with each account's login and points, so you can keep track."""
+    when = time.strftime("%Y-%m-%d %H:%M")
+    rows = [f"Morrisons More points — checked {when}", "=" * 44, ""]
+    total = 0
+    for r in results:
+        acc = r["account"]
+        rows.append(f"{acc['label']}")
+        rows.append(f"  Email:    {acc['email']}")
+        rows.append(f"  Password: {acc['password']}")
+        if r["points"] is None:
+            rows.append(f"  Points:   could not check ({r['error']})")
+        else:
+            total += r["points"]
+            fivers = r["points"] // FIVER_POINTS
+            rows.append(f"  Points:   {r['points']:,}" + (f"  (={fivers} x £5 Fiver)" if fivers else ""))
+        rows.append("")
+    rows.append("-" * 44)
+    rows.append(f"Total: {total:,} points across {len(results)} account(s)")
+    data = ("\n".join(rows)).encode("utf-8")
+    return discord.File(io.BytesIO(data), filename=f"morrisons-points-{time.strftime('%Y-%m-%d')}.txt")
+
+
+# ---------------------------------------------------------------- the bot ---
+
+intents = discord.Intents.default()
+client = discord.Client(intents=intents)
+tree = app_commands.CommandTree(client)
+checker = MorrisonsChecker()
+
+
+def owner_only():
+    async def predicate(interaction: discord.Interaction) -> bool:
+        if interaction.user.id != OWNER_ID:
+            await interaction.response.send_message("Sorry, only the bot's owner can use this.", ephemeral=True)
+            return False
+        return True
+    return app_commands.check(predicate)
+
+
+def screenshot_file():
+    if not checker.last_screenshot:
+        return None
+    return discord.File(io.BytesIO(checker.last_screenshot), filename="morrisons.png")
+
+
+class CheckForm(discord.ui.Modal, title="Check Morrisons points"):
+    accounts = discord.ui.TextInput(
+        label="Accounts (one per line)",
+        style=discord.TextStyle.paragraph,
+        placeholder="Mum | mum@example.com | password\nDad | dad@example.com | password\nme@example.com | password",
+        max_length=3000,
+    )
+
+    async def on_submit(self, interaction: discord.Interaction):
+        try:
+            accounts = parse_accounts(str(self.accounts))
+        except NeedsAttention as e:
+            await interaction.response.send_message(f"⚠️ {e}", ephemeral=True)
+            return
+
+        if checker.lock.locked():
+            await interaction.response.send_message(
+                "A check is already running. Give it a moment and try /check again.", ephemeral=True
+            )
+            return
+
+        # ephemeral = only you can see it, since it carries the logins and points
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        await interaction.followup.send(
+            f"Checking {len(accounts)} account(s), one at a time. Nothing is saved.", ephemeral=True
+        )
+
+        async def notify(text):
+            await interaction.followup.send(text, ephemeral=True)
+
+        results = await checker.check_all(accounts, notify)
+        await interaction.followup.send(
+            embed=summary_embed(results), file=summary_textfile(results), ephemeral=True
+        )
+
+
+@tree.command(name="check", description="Enter your Morrisons accounts and check all their points")
+@owner_only()
+async def check_cmd(interaction: discord.Interaction):
+    await interaction.response.send_modal(CheckForm())
+
+
+@tree.command(name="code", description="Enter the sign-in code Morrisons sent you")
+@app_commands.describe(code="The code from the Morrisons email or text")
+@owner_only()
+async def code_cmd(interaction: discord.Interaction, code: str):
+    if checker.give_code(code):
+        await interaction.response.send_message("Got it, signing in...", ephemeral=True)
+    else:
+        await interaction.response.send_message("I'm not waiting for a code right now.", ephemeral=True)
+
+
+@tree.command(name="screenshot", description="See what the bot's browser saw on its last check")
+@owner_only()
+async def screenshot_cmd(interaction: discord.Interaction):
+    file = screenshot_file()
+    if file:
+        await interaction.response.send_message("Here's the last page the bot saw:", file=file, ephemeral=True)
+    else:
+        await interaction.response.send_message("No screenshot yet. Run /check first.", ephemeral=True)
+
+
+@tree.error
+async def on_command_error(interaction: discord.Interaction, error: app_commands.AppCommandError):
+    if isinstance(error, app_commands.CheckFailure):
+        return  # someone other than the owner tried a command; they've already been told
+    log.exception("Command error", exc_info=error)
+
+
+@client.event
+async def setup_hook():
+    if GUILD_ID:
+        guild = discord.Object(id=GUILD_ID)
+        tree.copy_global_to(guild=guild)
+        await tree.sync(guild=guild)  # shows the commands in your server straight away
+    await tree.sync()
+
+
+@client.event
+async def on_ready():
+    log.info("Logged in to Discord as %s", client.user)
+
+
+if __name__ == "__main__":
+    client.run(DISCORD_TOKEN)
