@@ -42,6 +42,7 @@ MAX_ACCOUNTS = 10
 
 HOME_URL = "https://groceries.morrisons.com/"
 LOGIN_URL = "https://groceries.morrisons.com/login"
+MORE_URL = "https://more.morrisons.com/home"  # the More dashboard, where points and Fivers are shown
 FIVER_POINTS = 5000  # 5,000 More points = one £5 Fiver
 MORRISONS_GREEN = 0x00563F
 
@@ -106,8 +107,9 @@ def mask_email(email: str) -> str:
 
 # ------------------------------------------------------- reading the points ---
 
-# Runs inside the Morrisons page. Morrisons shows the points balance in the top
-# right corner once you're signed in, so look there first.
+# Runs inside the Morrisons More dashboard. The points balance is shown as the
+# main content (a big number next to the word "points"), so find the "N points"
+# on the page that's drawn in the largest text.
 EXTRACT_POINTS_JS = r"""
 () => {
   const toNumber = (s) => parseInt(String(s).replace(/[,\s]/g, ""), 10);
@@ -135,18 +137,20 @@ EXTRACT_POINTS_JS = r"""
     if (!/point|pts/i.test(label)) continue;
     const r = el.getBoundingClientRect();
     if (r.width === 0 && r.height === 0) continue;
-    if (r.top > 260) continue;            // header area only, not offers on the page
     const n = findIn(label);
-    if (n !== null) candidates.push({ n, right: r.right, top: r.top });
+    if (n === null) continue;
+    const fontSize = parseFloat(getComputedStyle(el).fontSize) || 0;
+    candidates.push({ n, fontSize, top: r.top });
   }
   if (candidates.length) {
-    candidates.sort((a, b) => b.right - a.right || a.top - b.top);
+    // The balance is the prominent number: biggest text, then highest up.
+    candidates.sort((a, b) => b.fontSize - a.fontSize || a.top - b.top);
     return candidates[0].n;
   }
 
   const tagged = document.querySelectorAll(
     '[class*="loyalty" i], [data-test*="loyalty" i], [data-testid*="loyalty" i], ' +
-    '[class*="points-balance" i], [data-test*="points" i], [data-testid*="points" i]'
+    '[class*="points-balance" i], [class*="pointsBalance" i], [data-test*="points" i], [data-testid*="points" i]'
   );
   for (const el of tagged) {
     const n = findIn(el.innerText || el.getAttribute("aria-label"));
@@ -257,6 +261,7 @@ class MorrisonsChecker:
         return None
 
     async def _login(self, page, account, notify):
+        """Go to the Morrisons login and sign in through Auth0."""
         log.info("Signing in as %s", mask_email(account["email"]))
         await page.goto(LOGIN_URL, wait_until="domcontentloaded")
         await self._settle(page, 4)
@@ -264,6 +269,10 @@ class MorrisonsChecker:
         if "auth.morrisons.com" not in page.url:
             return  # already signed in (shouldn't happen with a fresh browser, but just in case)
 
+        await self._fill_auth(page, account, notify)
+
+    async def _fill_auth(self, page, account, notify):
+        """Fill the Auth0 sign-in form. Assumes the page is on auth.morrisons.com."""
         await self._check_captcha(page)
 
         # Step 1: email
@@ -348,18 +357,37 @@ class MorrisonsChecker:
         page.on("response", lambda r: asyncio.ensure_future(on_response(r)))
         try:
             await self._login(page, account, notify)
-            await page.goto(HOME_URL, wait_until="domcontentloaded")
-            await self._settle(page)
+            await self._open_more_dashboard(page, account, notify)
             points = await self._read_points(page, json_hits)
             await self._snap(page)
             if points is None:
                 raise NeedsAttention(
-                    "Signed in, but couldn't spot the points balance on the page. "
+                    "Signed in, but couldn't spot the points balance on the More dashboard. "
                     "Use /screenshot and send it to Claude so the bot can be adjusted."
                 )
             return points
         finally:
             await page.close()
+
+    async def _open_more_dashboard(self, page, account, notify):
+        """Open more.morrisons.com, the dashboard that shows the points and Fivers balance."""
+        await page.goto(MORE_URL, wait_until="domcontentloaded")
+        await self._settle(page)
+        # If the More site still shows a Log in button, click it: the Morrisons
+        # account session we just created usually signs us in without a password.
+        try:
+            btn = page.locator('a:has-text("Log in"), button:has-text("Log in")').first
+            if await btn.count() and await btn.is_visible():
+                await btn.click()
+                await self._settle(page)
+                if "auth.morrisons.com" in page.url:
+                    await self._fill_auth(page, account, notify)
+                    await self._settle(page)
+                if "more.morrisons.com" not in page.url:
+                    await page.goto(MORE_URL, wait_until="domcontentloaded")
+                    await self._settle(page)
+        except Exception:
+            pass
 
     async def check_all(self, accounts, notify) -> list[dict]:
         """Check every account in turn, in its own fresh browser session. Returns a result per account."""
