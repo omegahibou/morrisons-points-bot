@@ -114,42 +114,61 @@ EXTRACT_POINTS_JS = r"""
 () => {
   const toNumber = (s) => parseInt(String(s).replace(/[,\s]/g, ""), 10);
   const sane = (n) => !Number.isNaN(n) && n >= 0 && n < 10000000;
+  const plainNumber = /^([\d]{1,3}(?:,[\d]{3})+|[\d]+)$/;   // "16,175" or "250"
 
-  // --- Strategy 1 (primary): the balance is a big plain number near the
-  // "More Points" label. On the dashboard the number ("16,175") and the label
-  // ("More Points") live in SEPARATE elements, so match a plain-number leaf
-  // whose ancestor text mentions "more points".
-  const plainNumber = /^\s*([\d]{1,3}(?:,[\d]{3})+|[\d]{3,}|[\d]{1,2})\s*$/;
-  const nearPoints = [];
-  const allNumbers = [];
-  for (const el of document.querySelectorAll("body *")) {
-    if (el.children.length !== 0) continue;           // leaf nodes only
-    const text = (el.innerText || el.textContent || "").trim();
-    if (!text) continue;
-    if (/[£$€%]/.test(text)) continue;                 // skip money / percents
-    const m = text.match(plainNumber);
-    if (!m) continue;
-    const n = toNumber(m[1]);
+  // Collect every on-screen number drawn as plain text (no £/$/€/%), via a
+  // text-node walk so it works whatever wraps the number. Each record keeps
+  // the value, the font size it's drawn at, its position, and the parent el.
+  const numbers = [];
+  const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+  let tn;
+  while ((tn = walker.nextNode())) {
+    const raw = (tn.nodeValue || "").trim();
+    if (!raw) continue;
+    if (!plainNumber.test(raw)) continue;
+    const n = toNumber(raw);
     if (!sane(n)) continue;
+    const el = tn.parentElement;
+    if (!el) continue;
+    const prev = (tn.previousSibling && tn.previousSibling.textContent) || "";
+    const combined = (prev + " " + (el.textContent || ""));
+    if (/[£$€%]/.test(combined)) continue;               // skip money / percents
     const r = el.getBoundingClientRect();
     if (r.width === 0 && r.height === 0) continue;
     const fontSize = parseFloat(getComputedStyle(el).fontSize) || 0;
-    const rec = { n, fontSize, top: r.top };
-    allNumbers.push(rec);
-    // Does an ancestor (up to 5 levels) mention "more points" / "points"?
-    let node = el, near = false;
-    for (let i = 0; i < 5 && node; i++) {
-      const t = (node.innerText || node.textContent || "");
-      if (/more\s*points|points\b/i.test(t)) { near = true; break; }
-      node = node.parentElement;
-    }
-    if (near) nearPoints.push(rec);
+    numbers.push({ n, fontSize, top: r.top, el });
   }
-  if (nearPoints.length) {
-    // Prominent number wins: biggest text, then highest up the page.
-    nearPoints.sort((a, b) => b.fontSize - a.fontSize || a.top - b.top);
-    return nearPoints[0].n;
+
+  const climbText = (el, levels) => {
+    let node = el, out = "";
+    for (let i = 0; i < levels && node; i++) { out += " " + (node.textContent || ""); node = node.parentElement; }
+    return out;
+  };
+
+  // --- Strategy 1a (primary): anchor on the "More Points" label. Find the
+  // card that holds it, then take the biggest plain number inside that card.
+  const labels = [];
+  for (const el of document.querySelectorAll("body *")) {
+    if (el.children.length > 2) continue;
+    const t = (el.textContent || "").trim();
+    if (/^more\s*points$/i.test(t)) labels.push(el);
   }
+  for (const lbl of labels) {
+    // Climb a few levels to the surrounding card.
+    let card = lbl;
+    for (let i = 0; i < 4 && card.parentElement; i++) card = card.parentElement;
+    const inside = numbers
+      .filter((x) => card.contains(x.el))
+      .sort((a, b) => b.fontSize - a.fontSize || a.top - b.top);
+    if (inside.length) return inside[0].n;
+  }
+
+  // --- Strategy 1b: a number whose nearby text (self + up to 4 ancestors)
+  // says "more points", biggest font wins.
+  const nearPoints = numbers
+    .filter((x) => /more\s*points|points\b|pts\b/i.test(climbText(x.el, 4)))
+    .sort((a, b) => b.fontSize - a.fontSize || a.top - b.top);
+  if (nearPoints.length) return nearPoints[0].n;
 
   // --- Strategy 2: an element that itself reads like "N points".
   const patterns = [
