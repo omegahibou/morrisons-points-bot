@@ -113,6 +113,45 @@ def mask_email(email: str) -> str:
 EXTRACT_POINTS_JS = r"""
 () => {
   const toNumber = (s) => parseInt(String(s).replace(/[,\s]/g, ""), 10);
+  const sane = (n) => !Number.isNaN(n) && n >= 0 && n < 10000000;
+
+  // --- Strategy 1 (primary): the balance is a big plain number near the
+  // "More Points" label. On the dashboard the number ("16,175") and the label
+  // ("More Points") live in SEPARATE elements, so match a plain-number leaf
+  // whose ancestor text mentions "more points".
+  const plainNumber = /^\s*([\d]{1,3}(?:,[\d]{3})+|[\d]{3,}|[\d]{1,2})\s*$/;
+  const nearPoints = [];
+  const allNumbers = [];
+  for (const el of document.querySelectorAll("body *")) {
+    if (el.children.length !== 0) continue;           // leaf nodes only
+    const text = (el.innerText || el.textContent || "").trim();
+    if (!text) continue;
+    if (/[£$€%]/.test(text)) continue;                 // skip money / percents
+    const m = text.match(plainNumber);
+    if (!m) continue;
+    const n = toNumber(m[1]);
+    if (!sane(n)) continue;
+    const r = el.getBoundingClientRect();
+    if (r.width === 0 && r.height === 0) continue;
+    const fontSize = parseFloat(getComputedStyle(el).fontSize) || 0;
+    const rec = { n, fontSize, top: r.top };
+    allNumbers.push(rec);
+    // Does an ancestor (up to 5 levels) mention "more points" / "points"?
+    let node = el, near = false;
+    for (let i = 0; i < 5 && node; i++) {
+      const t = (node.innerText || node.textContent || "");
+      if (/more\s*points|points\b/i.test(t)) { near = true; break; }
+      node = node.parentElement;
+    }
+    if (near) nearPoints.push(rec);
+  }
+  if (nearPoints.length) {
+    // Prominent number wins: biggest text, then highest up the page.
+    nearPoints.sort((a, b) => b.fontSize - a.fontSize || a.top - b.top);
+    return nearPoints[0].n;
+  }
+
+  // --- Strategy 2: an element that itself reads like "N points".
   const patterns = [
     /([\d][\d,]*)\s*(?:more\s*)?(?:points?|pts)\b/i,
     /points?\s*(?:balance)?\s*[:\-]?\s*([\d][\d,]*)/i
@@ -123,12 +162,11 @@ EXTRACT_POINTS_JS = r"""
       const m = text.match(re);
       if (m) {
         const n = toNumber(m[1]);
-        if (!Number.isNaN(n) && n >= 0 && n < 10000000) return n;
+        if (sane(n)) return n;
       }
     }
     return null;
   };
-
   const candidates = [];
   for (const el of document.querySelectorAll("body *")) {
     if (el.children.length > 3) continue;
@@ -143,11 +181,11 @@ EXTRACT_POINTS_JS = r"""
     candidates.push({ n, fontSize, top: r.top });
   }
   if (candidates.length) {
-    // The balance is the prominent number: biggest text, then highest up.
     candidates.sort((a, b) => b.fontSize - a.fontSize || a.top - b.top);
     return candidates[0].n;
   }
 
+  // --- Strategy 3: loyalty/points-tagged containers.
   const tagged = document.querySelectorAll(
     '[class*="loyalty" i], [data-test*="loyalty" i], [data-testid*="loyalty" i], ' +
     '[class*="points-balance" i], [class*="pointsBalance" i], [data-test*="points" i], [data-testid*="points" i]'
